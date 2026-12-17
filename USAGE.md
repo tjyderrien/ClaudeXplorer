@@ -1,15 +1,16 @@
 # Claude Explorer
 
 Find, triage and dispatch [Claude Code](https://claude.com/claude-code) work across all your machines.
+[opencode](https://opencode.ai) sessions are found, triaged and moved along with the Claude Code ones.
 
-- **Triage.** Lists the Claude Code sessions on every host and groups the unfinished ones by what you have to
-  do to finish them: run a command, push git, answer, restart, wait or close.
+- **Triage.** Lists the Claude Code and opencode sessions on every host and groups the unfinished ones by
+  what you have to do to finish them: run a command, push git, answer, restart, wait or close.
 - **Todoist tasks and points.** `todo` turns pending sessions into [Todoist](https://todoist.com) tasks and
   gives you points for finishing them.
 - **Agents from Todoist.** `dispatch` goes the other way: Todoist tasks labelled `@claude` are handed to
   unattended Claude Code agents on your machines, spread over several Claude accounts (for example the seats
   of a Team plan), and their reports come back as comments.
-- **Moving sessions.** `move` carries Claude Code sessions, and the folders they work in, to another
+- **Moving sessions.** `move` carries these sessions, and the folders they work in, to another
   host before a machine goes down for maintenance. It only runs when you type it, and asks first.
 - **Zero install on the other hosts.** Hosts are discovered with `tailscale status --json` (or named with
   `--hosts`); each one is read over SSH by piping a small standard-library-only Python script to
@@ -56,6 +57,23 @@ claude-explorer --json                  # raw session data
 To pick a session back up, go to its folder on that machine and run `claude --resume`. Grouping relies on
 keywords in each session's last reply, so a few sessions land in the wrong group. When a task was resumed in
 several sessions, only the most recent is shown.
+
+### opencode sessions
+
+There is nothing to switch on: on each host that has an opencode database
+(`~/.local/share/opencode/opencode.db`), its sessions join the same listing, groups, `todo` tasks and filters.
+Their hash starts with `ses_`; reopen one from its folder with `opencode --session <id>` (the full id is in
+`--json`, where `tool` is `claude` or `opencode`, and in the Todoist task).
+
+- The database is only read. If it can't be opened in place (a full disk, say), a temporary copy is read.
+- If it can't be read at all, the host's Claude sessions are still listed, an error is printed, and `todo`
+  leaves that host's opencode and git tasks alone.
+- Subagents' sessions count as part of their parent; archived sessions are done.
+- The open session is the last one the running process worked on, according to opencode's own log (Linux
+  only). Nothing is guessed: if the log doesn't settle it, a warning names the sessions it could be, `move`
+  refuses them all, and `todo` closes none of that host's opencode or git tasks. A session merely looked at
+  in opencode, without sending anything, leaves no trace and doesn't count as open.
+- `dispatch` still starts Claude Code agents only.
 
 ## Todoist tasks and points
 
@@ -243,7 +261,11 @@ When the home folders differ (`/home/thibault` here, `/home/thibault.derrien` th
 home are rewritten in the transcripts, and each session is filed under the project folder `claude --resume`
 looks in: the one it was started in. Your own files are copied unchanged.
 
-Sessions still open on the source host (running or idle, with a live `claude` process) are refused: exit
+opencode sessions are rows of a database, so they go through `opencode export` and `opencode import`, with
+their subagents' sessions. opencode must be installed on both hosts, and the session's folder must be on the
+target; the plan lists the sessions that can't move and why. Their to-do lists and undo snapshots stay behind.
+
+Sessions still open on the source host (running or idle, with a live `claude` or `opencode` process) are refused: exit
 them and run `move` again. The target never replaces a file that already exists, so running `move` twice
 copies nothing new, and memory files already on the target win. If the target's account isn't logged in,
 the plan says so. At the end, `move` checks that every transcript arrived, prints the `ssh` / `cd` /

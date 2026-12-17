@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""claude-explorer — find, triage and dispatch Claude Code work across your machines.
+"""claude-explorer — find, triage and dispatch Claude Code (and opencode) work across your machines.
 
 Hosts are discovered with `tailscale status --json` (or given with --hosts). Each Linux host is read
 over SSH by piping a small stdlib-only Python script to `python3 -` (nothing is installed remotely);
 the local machine is read directly.
 
-    claude-explorer               Claude Code sessions on every host, grouped by how to finish them
+    claude-explorer               Claude Code and opencode sessions on every host, grouped by how to finish them
     claude-explorer todo          ... as Todoist tasks, with points for finishing them
     claude-explorer dispatch      hand Todoist tasks labelled @claude to Claude Code agents
     claude-explorer videos        gather the screen recordings of a terminal into one folder
-    claude-explorer move          move Claude Code sessions (and their folders) to another host
+    claude-explorer move          move these sessions (and their folders) to another host
 
 Required Notice: Copyright 2026 Thibault JY Derrien (https://github.com/tjyderrien)
 Licensed under PolyForm Noncommercial 1.0.0 (see LICENSE.md); commercial use needs a separate license.
@@ -153,10 +153,45 @@ def bar(pct, width=10):
 
 
 # ---------------------------------------------------------------------------------------------
-# Claude Code sessions: a stdlib-only worker summarizes ~/.claude on each host; triage happens here.
+# Claude Code and opencode sessions: a stdlib-only worker summarizes ~/.claude and opencode's database on
+# each host, in the same form; triage happens here and doesn't care which tool a session belongs to.
 # ---------------------------------------------------------------------------------------------
-CLAUDE_AGENT = r'''
-import glob, json, os, re, subprocess, sys, time
+# Shared by the workers below: reading opencode's session database (one SQLite file per host).
+OPENCODE_LIB = r'''
+import os, shutil, tempfile
+
+OC_DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "opencode")
+OC_DB = os.path.join(OC_DATA, "opencode.db")
+
+def oc_read(query):
+    """query(connection) on opencode's database, read-only; None when this host has none."""
+    if not os.path.exists(OC_DB):
+        return None
+    import sqlite3
+    try:
+        db = sqlite3.connect("file:%s?mode=ro" % OC_DB, uri=True, timeout=10)
+        try:
+            return query(db)
+        finally:
+            db.close()
+    except sqlite3.OperationalError:
+        # E.g. a full disk: SQLite can't make its -shm file. Read a copy, in memory if possible.
+        tmp = tempfile.mkdtemp(dir="/dev/shm" if os.access("/dev/shm", os.W_OK) else None)
+        try:
+            for suffix in ("", "-wal"):
+                if os.path.exists(OC_DB + suffix):
+                    shutil.copy(OC_DB + suffix, os.path.join(tmp, "opencode.db" + suffix))
+            db = sqlite3.connect(os.path.join(tmp, "opencode.db"))
+            try:
+                return query(db)
+            finally:
+                db.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+'''
+
+CLAUDE_AGENT = OPENCODE_LIB + r'''
+import calendar, glob, json, os, re, subprocess, sys, time
 
 DAYS = float(sys.argv[1])
 CONFIGS = sys.argv[2:] or ["~/.claude"]
@@ -250,7 +285,7 @@ def summarize(path, live):
     sid = os.path.basename(path)[:-6]
     entry = live.get(sid)
     return {
-        "id": sid, "path": path, "cwd": cwd, "title": title,
+        "tool": "claude", "id": sid, "path": path, "cwd": cwd, "title": title,
         "start": first_ts, "end": last_ts or time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(os.path.getmtime(path))),
         "prompts": len(prompts), "first_prompt": prompts[0][:400],
         "last_prompt": prompts[-1][:400], "last_reply": last_reply[-1500:], "last_kind": last_kind,
@@ -273,7 +308,196 @@ for config in CONFIGS:
         if summary:
             summary["config"] = config
             sessions.append(summary)
-json.dump({"home": HOME, "sessions": sessions}, sys.stdout)
+
+def oc_processes():
+    """Running opencode processes (Linux): pid, folder, start time in ms, session given with -s, server?"""
+    found = []
+    try:
+        with open("/proc/stat") as f:
+            boot = next(int(line.split()[1]) for line in f if line.startswith("btime"))
+    except (OSError, StopIteration):
+        return found
+    for proc in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(proc + "/cmdline", errors="replace") as f:
+                args = [a for a in f.read().split("\0") if a]
+            names = [os.path.basename(a) for a in args[:2]]
+            if "opencode" not in names:
+                continue
+            args = args[names.index("opencode") + 1:]
+            if args and args[0] in ("export", "import", "db", "session", "stats", "models", "auth", "upgrade"):
+                continue
+            cwd = os.readlink(proc + "/cwd")
+            with open(proc + "/stat") as f:
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        except (OSError, ValueError, IndexError):
+            continue
+        sid = None
+        for i, a in enumerate(args):
+            if a in ("-s", "--session") and i + 1 < len(args):
+                sid = args[i + 1]
+            elif a.startswith("--session="):
+                sid = a.split("=", 1)[1]
+        if args and args[0] != "run" and os.path.isdir(os.path.join(cwd, args[0])):
+            cwd = os.path.realpath(os.path.join(cwd, args[0]))  # `opencode some/project`
+        found.append({"pid": int(os.path.basename(proc)), "cwd": cwd, "sid": sid,
+                      "start": (boot + ticks / float(os.sysconf("SC_CLK_TCK"))) * 1000,
+                      "server": bool(args) and args[0] in ("serve", "web")})
+    return found
+
+def oc_runs():
+    """opencode's log: each process writes under its own run id. Run id -> when and in which folder it began,
+    the sessions it worked on (latest last), and those it is working on."""
+    runs = {}
+    for path in sorted(glob.glob(os.path.join(OC_DATA, "log", "*.log"))):
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.match(r"timestamp=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3})Z .*?\brun=(\w+) (.*)", line)
+                if not m:
+                    continue
+                run = runs.get(m.group(3))
+                if run is None:
+                    first = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) * 1000 + int(m.group(2))
+                    run = runs[m.group(3)] = {"first": first, "cwd": None, "worked": [], "looping": set()}
+                text = m.group(4)
+                if run["cwd"] is None and text.startswith('message="creating instance" directory='):
+                    run["cwd"] = text.split(" directory=", 1)[1].strip().strip('"')
+                s = re.search(r"\bsession\.id=(ses_\w+)", text) or re.match(r"message=created id=(ses_\w+)", text)
+                if not s:
+                    continue
+                sid = s.group(1)
+                if sid in run["worked"]:
+                    run["worked"].remove(sid)
+                run["worked"].append(sid)
+                if text.startswith("message=loop "):
+                    run["looping"].add(sid)
+                elif text.startswith(('message="exiting loop"', "message=cancel")):
+                    run["looping"].discard(sid)
+    return runs
+
+def oc_match(procs, runs):
+    """pid -> run id, only where one single run fits (same folder, begun as the process started)."""
+    fits = {}
+    for p in procs:
+        fits[p["pid"]] = set(
+            k for k, r in runs.items() if -5000 <= r["first"] - p["start"] <= 30000 and
+            (p["server"] or (r["cwd"] and os.path.realpath(r["cwd"]) == os.path.realpath(p["cwd"]))))
+    matched = {}
+    while True:
+        # A run that fits two processes is nobody's until one of them is settled by another run.
+        sure = [(pid, next(iter(ks))) for pid, ks in fits.items() if len(ks) == 1 and
+                sum(1 for other in fits.values() if ks <= other) == 1]
+        if not sure:
+            return matched
+        for pid, k in sure:
+            matched[pid] = k
+            del fits[pid]
+
+def oc_live(rows, parents):
+    """(session id -> process, session id -> pid that may have it open). Nothing is guessed: a process whose
+    run can't be told makes every session it could have open a "maybe", and a warning."""
+    live, maybe = {}, {}
+    procs = oc_processes()
+    runs = oc_runs() if procs else {}
+    matched = oc_match(procs, runs)
+
+    def top(sid):  # a subagent's session counts as its parent
+        while parents.get(sid):
+            sid = parents[sid]
+        return sid
+
+    for p in procs:
+        run = runs.get(matched.get(p["pid"]))
+        if run:
+            p["looping"] = set(top(x) for x in run["looping"])
+            last = run["worked"][-1] if run["worked"] else p["sid"]
+            for sid in p["looping"] | (set([top(last)]) if last and not p["server"] else set()):
+                live[sid] = p
+            continue
+        could = [r["id"] for r in rows if r["id"] == p["sid"] or r["updated"] >= p["start"] and
+                 (p["server"] or os.path.realpath(r["cwd"]) == os.path.realpath(p["cwd"]))]
+        for sid in could:
+            maybe[sid] = p["pid"]
+        if could:
+            warnings.append("can't tell which session opencode pid %d has open in %s: %s" % (
+                p["pid"], p["cwd"], ", ".join(x[:12] for x in could)))
+    return live, dict((k, v) for k, v in maybe.items() if k not in live)
+
+def oc_iso(ms):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms / 1000.0)) + ".%03dZ" % (ms % 1000)
+
+def oc_summarize(db, r, proc, maybe):
+    parts = {}
+    for mid, data in db.execute("SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created, id",
+                                (r["id"],)):
+        parts.setdefault(mid, []).append(json.loads(data))
+    prompts, last_reply, last_kind, limit, busy, last_ts = [], "", None, False, False, r["created"]
+    shell = False  # `!command` typed by the user: recorded as a message pair, but the model did nothing
+    for mid, created, data in db.execute("SELECT id, time_created, data FROM message WHERE session_id = ? "
+                                         "ORDER BY time_created, id", (r["id"],)):
+        msg = json.loads(data)
+        own = parts.get(mid, [])
+        done = (msg.get("time") or {}).get("completed")
+        last_ts = max(last_ts, done or created)
+        texts = [p for p in own if p.get("type") == "text" and (p.get("text") or "").strip()]
+        if msg.get("role") == "user":
+            text = "\n".join(p["text"] for p in texts if not p.get("synthetic") and not p.get("ignored")).strip()
+            shell = bool(texts) and not text
+            if text:
+                prompts.append(re.sub(r"\s+", " ", text))
+                last_kind, limit = "prompt", False
+            busy = bool(text) and bool(proc) and r["id"] in proc["looping"] and time.time() * 1000 - created < 300000
+            continue
+        if shell:
+            continue
+        error, limit = msg.get("error") or {}, False
+        for p in own:
+            if p.get("type") == "text" and (p.get("text") or "").strip():
+                last_reply, last_kind = p["text"].strip(), "reply"
+            elif p.get("type") == "tool":
+                last_kind = "tool_use"
+        busy = not done and not error and bool(proc) and created >= proc["start"]
+        if error or not done:
+            last_kind = "tool_use"  # cut off, whatever it had already written
+        if error and error.get("name") != "MessageAbortedError":
+            last_reply = str((error.get("data") or {}).get("message") or error.get("name"))
+            limit = bool(re.search(r"(usage|rate).?limit|quota|insufficient (credit|balance)|\b429\b", last_reply, re.I))
+        asked = [p for p in own if p.get("tool") == "question" and (p.get("state") or {}).get("status") == "running"]
+        if busy and asked:  # waiting for an answer, not working
+            questions = ((asked[-1]["state"].get("input") or {}).get("questions")) or []
+            last_reply = " ".join(str(q.get("question", "")) for q in questions if isinstance(q, dict)).strip()
+            last_reply = last_reply.rstrip("?") + "?"
+            last_kind, busy = "reply", False
+    if not prompts:
+        return None
+    title = r["title"] or ""
+    return {
+        "tool": "opencode", "id": r["id"], "path": OC_DB, "cwd": r["cwd"], "config": None,
+        "title": "" if re.match(r"(New|Child) session - \d{4}-", title) else title,
+        "start": oc_iso(r["created"]), "end": oc_iso(last_ts),
+        "prompts": len(prompts), "first_prompt": prompts[0][:400],
+        "last_prompt": prompts[-1][:400], "last_reply": last_reply[-1500:], "last_kind": last_kind,
+        "limit": limit, "archived": bool(r["archived"]),
+        "live": {"pid": proc["pid"], "status": "busy" if busy else "idle", "name": None,
+                 "kind": "server" if proc["server"] else "interactive"} if proc else None,
+        "maybe_live": maybe,  # pid of a process that may have it open
+        "git": git_state(r["cwd"]),
+    }
+
+def oc_sessions(db):
+    # Subagents' sessions have a parent, and are part of it.
+    rows = [dict(zip(("id", "cwd", "title", "created", "updated", "archived"), row)) for row in db.execute(
+        "SELECT id, directory, title, time_created, time_updated, time_archived FROM session "
+        "WHERE parent_id IS NULL AND time_updated >= ? ORDER BY time_updated DESC", (cutoff * 1000,))]
+    live, maybe = oc_live(rows, dict(db.execute("SELECT id, parent_id FROM session")))
+    return [s for s in (oc_summarize(db, r, live.get(r["id"]), maybe.get(r["id"])) for r in rows) if s]
+
+warnings = []
+try:
+    sessions += oc_read(oc_sessions) or []
+except Exception as e:  # never lose the Claude sessions over this
+    warnings.append("opencode sessions not read: %s" % e)
+json.dump({"home": HOME, "sessions": sessions, "warnings": warnings}, sys.stdout)
 '''
 
 DEFAULT_CLAUDE = "~/.claude"
@@ -326,6 +550,18 @@ def resume_cmd(config, sid=""):
     return ("%sclaude --resume %s" % (env, sid)).strip()
 
 
+def resume_session(s, pick=False):
+    """Command that reopens a session from its folder (pick: Claude Code's own chooser will do)."""
+    if s.get("tool") == "opencode":
+        return "opencode --session " + s["id"]
+    return resume_cmd(s.get("config"), "" if pick else s["id"])
+
+
+def short_id(s):
+    """Enough of the id to tell sessions apart: opencode's all start with "ses_"."""
+    return s["id"][:12 if s.get("tool") == "opencode" else 8]
+
+
 def claude_cmd(node, cfg, is_self, days):
     return remote_python(node, cfg, is_self, [str(days)] + list(claude_accounts(cfg).values()))
 
@@ -350,7 +586,9 @@ def claude_classify(s):
     reply = s["last_reply"]
     if live and live.get("status") == "busy":
         return "RUNNING"
-    if LIMIT_RE.search(reply[-300:]):
+    if s.get("archived"):
+        return "DONE"
+    if s.get("limit") or LIMIT_RE.search(reply[-300:]):
         return "LIMIT"
     if s["last_kind"] == "prompt" and BYE_RE.search(s["last_prompt"]):
         return "DONE"
@@ -383,7 +621,7 @@ def claude_dedupe(sessions):
     """Resumed/forked sessions repeat the same first prompt; keep the most recent."""
     groups = {}
     for s in sessions:
-        groups.setdefault((s["node"], s["first_prompt"][:200]), []).append(s)
+        groups.setdefault((s["node"], s.get("tool"), s["first_prompt"][:200]), []).append(s)
     kept = []
     for group in groups.values():
         latest = max(group, key=lambda s: s["end"])
@@ -481,9 +719,9 @@ def render_claude(sessions, show_all, by, markdown=False):
         if key not in seen:  # one git row per folder
             seen.add(key)
             unique.append(s)
-    rows = {s["id"]: [s["node"], s["id"][:8], project(s), ago(s["end"]), next_step(s)] for s in unique}
+    rows = {s["id"]: [s["node"], short_id(s), project(s), ago(s["end"]), next_step(s)] for s in unique}
     head = ["Host", "Hash", "Project", "Last", "Next step"]
-    w = [min(cap, max([len(head[i])] + [len(r[i]) for r in rows.values()])) for i, cap in enumerate([16, 8, 28, 4])]
+    w = [min(cap, max([len(head[i])] + [len(r[i]) for r in rows.values()])) for i, cap in enumerate([16, 12, 28, 4])]
     rest = max(30, shutil.get_terminal_size((140, 24)).columns - sum(w) - 10)
     fmt = "  %-{}s  %-{}s  %-{}s  %-{}s  %s".format(*w)
     order = [m for m, _ in CLAUDE_METHODS]
@@ -508,13 +746,15 @@ def render_claude(sessions, show_all, by, markdown=False):
 
 
 def claude_sessions(cfg, only, days):
-    """Classified sessions of every target host; returns (sessions, errors, skipped, targets)."""
+    """Classified sessions of every target host; returns (sessions, errors, skipped, targets). A host whose
+    Claude sessions were read but not its opencode ones is in errors too, with "partial" set."""
     targets, skipped = targets_for(cfg, only)
     with cf.ThreadPoolExecutor(max_workers=16) as ex:
         results = list(ex.map(lambda t: claude_on_host(t[0], cfg, t[1], days), targets))
     exclude = [re.compile(p, re.I) for p in cfg["claude_exclude"]]
     names = {d: n for n, d in claude_accounts(cfg).items()}
     sessions, errors = [], [r for r in results if "error" in r]
+    errors += [{"node": r["node"], "error": w, "partial": True} for r in results for w in r.get("warnings", [])]
     for data in results:
         for s in data.get("sessions", []):
             if not any(p.search(s["cwd"]) or p.search(s["first_prompt"]) for p in exclude):
@@ -529,7 +769,7 @@ def claude_sessions(cfg, only, days):
 
 def claude_main(argv):
     ap = argparse.ArgumentParser(prog="claude-explorer",
-                                 description="List the Claude Code sessions on every host and group them "
+                                 description="List the Claude Code and opencode sessions on every host and group them "
                                              "by how to finish them")
     ap.add_argument("--days", type=float, default=60, help="look back this many days (default %(default)g)")
     ap.add_argument("--hosts", help="comma-separated host names")
@@ -551,12 +791,11 @@ def claude_main(argv):
         print(json.dumps({"sessions": sessions, "errors": errors,
                           "skipped": [p["name"] for p in skipped]}, indent=1))
     else:
-        print("Claude sessions on %s (last %g days)" % (", ".join(n["name"] for n, _ in targets) or "no host",
-                                                            a.days))
+        print("Sessions on %s (last %g days)" % (", ".join(n["name"] for n, _ in targets) or "no host", a.days))
         print(render_claude(sessions, a.all, a.by) or "\nnothing pending")
     if a.markdown:
         with open(os.path.expanduser(a.markdown), "w") as f:
-            f.write("# Claude sessions — %s\n" % time.strftime("%Y-%m-%d %H:%M"))
+            f.write("# Claude Code and opencode sessions — %s\n" % time.strftime("%Y-%m-%d %H:%M"))
             f.write(render_claude(sessions, a.all, a.by, markdown=True) + "\n")
     for r in errors:
         print("%s: ERROR: %s" % (r["node"], r["error"]), file=sys.stderr)
@@ -640,7 +879,7 @@ def todo_key(s):
 def todo_task(s):
     content = "%s [%s] %s: %s" % (TODO_VERBS[s["method"]], s["node"], project(s), one_line(next_step(s), 200))
     description = "Folder: %s on %s\nResume: cd %s && %s\nWorth %d points (claude-explorer todo)" % (
-        s["cwd"] or s["home"], s["node"], shlex.quote(s["cwd"] or s["home"]), resume_cmd(s.get("config")),
+        s["cwd"] or s["home"], s["node"], shlex.quote(s["cwd"] or s["home"]), resume_session(s, pick=True),
         TODO_POINTS[s["method"]])
     return content, description
 
@@ -683,8 +922,9 @@ def render_score(state):
         bar(100.0 * into / LEVEL_POINTS), into, LEVEL_POINTS, streak(state["log"]), len(state["tasks"]))
 
 
-def todo_sync(token, cfg, sessions, reachable, days, dry_run):
-    """Mirror pending sessions into Todoist; returns (state, [log entries earned now], [created], [closed])."""
+def todo_sync(token, cfg, sessions, reachable, days, dry_run, partial=()):
+    """Mirror pending sessions into Todoist; returns (state, [log entries earned now], [created], [closed]).
+    partial: hosts whose opencode sessions couldn't be read."""
     state = load_todo_state()
     state.setdefault("dismissed", {})
     # A day of margin: a session a little younger than --days may have dropped out between two runs.
@@ -695,6 +935,13 @@ def todo_sync(token, cfg, sessions, reachable, days, dry_run):
     open_ids = {t["id"] for t in todoist_all(token, "/tasks?project_id=" + project_id)} if not dry_run else None
     earned, created, closed = [], [], []
 
+    def gone(key):
+        """Not pending any more, and we did look: an unread session isn't a finished one."""
+        host, what = key.split(":", 1)
+        # A folder's git task may have come from an opencode session as well.
+        unread = host in partial and what.startswith(("ses_", "/"))
+        return key not in pending and host in reachable and not unread
+
     def award(key, task, why):
         entry = {"date": time.strftime("%Y-%m-%d"), "time": time.strftime("%H:%M"), "points": task["points"],
                  "what": task["content"], "how": why}
@@ -704,7 +951,7 @@ def todo_sync(token, cfg, sessions, reachable, days, dry_run):
 
     for key, task in list(state["tasks"].items()):
         if dry_run:
-            if key not in pending and key.split(":", 1)[0] in reachable:
+            if gone(key):
                 closed.append(task["content"])
             continue
         if task["id"] not in open_ids:
@@ -715,7 +962,7 @@ def todo_sync(token, cfg, sessions, reachable, days, dry_run):
             else:
                 del state["tasks"][key]
                 state["dismissed"][key] = True  # deleted in Todoist: don't add it back
-        elif key not in pending and key.split(":", 1)[0] in reachable:
+        elif gone(key):
             todoist(token, "POST", "/tasks/%s/close" % task["id"])
             closed.append(task["content"])
             if task.get("end", "") < cutoff:
@@ -748,7 +995,7 @@ def todo_sync(token, cfg, sessions, reachable, days, dry_run):
 
 def todo_main(argv):
     ap = argparse.ArgumentParser(prog="claude-explorer todo",
-                                 description="Turn pending Claude Code sessions into Todoist tasks and earn "
+                                 description="Turn pending Claude Code and opencode sessions into Todoist tasks and earn "
                                              "points for finishing them")
     ap.add_argument("--days", type=float, default=60, help="look back this many days (default %(default)g)")
     ap.add_argument("--hosts", help="comma-separated host names")
@@ -770,9 +1017,10 @@ def todo_main(argv):
                  "  (token: Todoist > Settings > Integrations > Developer)" % CONFIG_PATH)
     only = set(x for x in a.hosts.split(",") if x) if a.hosts else None
     sessions, errors, skipped, targets = claude_sessions(cfg, only, a.days)
-    reachable = {n["name"] for n, _ in targets} - {r["node"] for r in errors}
+    reachable = {n["name"] for n, _ in targets} - {r["node"] for r in errors if not r.get("partial")}
+    partial = {r["node"] for r in errors if r.get("partial")}
     try:
-        state, earned, created, closed = todo_sync(token, cfg, sessions, reachable, a.days, a.dry_run)
+        state, earned, created, closed = todo_sync(token, cfg, sessions, reachable, a.days, a.dry_run, partial)
     except TodoistError as exc:
         sys.exit("claude-explorer: Todoist: %s" % exc)
     prefix = "would " if a.dry_run else ""
@@ -1492,8 +1740,8 @@ def videos_main(argv):
 # Move: carry Claude Code sessions (and the folders they work in) to another host, e.g. before
 # maintenance. Only ever run by hand: it shows a plan, asks, copies, and leaves the originals alone.
 # ---------------------------------------------------------------------------------------------
-MOVE_AGENT = r'''
-import json, os, subprocess, sys, tarfile
+MOVE_AGENT = OPENCODE_LIB + r'''
+import glob, json, os, shutil, subprocess, sys, tarfile, tempfile
 
 op, arg = sys.argv[1], json.loads(sys.argv[2])
 HOME = os.path.expanduser("~")
@@ -1534,7 +1782,48 @@ def git_of(path):
     lines = r.stdout.splitlines()
     return {"branch": lines[0][3:].split("...")[0] if lines else "", "dirty": max(0, len(lines) - 1)}
 
-if op == "inspect":
+def oc_binary():
+    """opencode's path; a non-login shell often lacks it in PATH."""
+    places = [os.path.join(HOME, d, "opencode") for d in (".opencode/bin", ".local/bin", ".bun/bin", ".npm-global/bin")]
+    places += ["/usr/local/bin/opencode", "/opt/homebrew/bin/opencode"]
+    places += sorted(glob.glob(os.path.join(HOME, ".nvm/versions/node/*/bin/opencode")))
+    return shutil.which("opencode") or next((p for p in places if os.access(p, os.X_OK)), None)
+
+def oc_family(db):
+    """The asked sessions that are in the database -> [their subagents' sessions, parents first]."""
+    parents = list(db.execute("SELECT id, parent_id FROM session ORDER BY time_created"))
+    known, out = set(i for i, _ in parents), {}
+    for sid in arg["ids"]:
+        if sid in known:
+            family = [sid]
+            for x in family:  # grows while it is read
+                family += [i for i, p in parents if p == x and i not in family]
+            out[sid] = family[1:]
+    return out
+
+def oc_run(args, **kw):
+    r = subprocess.run([oc_binary()] + args, stderr=subprocess.PIPE, timeout=600, **kw)
+    if r.returncode != 0:
+        sys.exit("opencode %s: %s" % (args[0], (r.stderr.decode(errors="replace").strip().splitlines() or
+                                                ["exit %d" % r.returncode])[-1]))
+
+if op == "opencode":  # is opencode here, and which of these sessions does it have?
+    emit({"bin": oc_binary(), "login": os.path.exists(os.path.join(OC_DATA, "auth.json")),
+          "have": oc_read(oc_family) or {}})
+elif op == "oc_export":  # one session as JSON on stdout (by way of a file: a pipe may lose the end)
+    with tempfile.TemporaryFile() as f:
+        oc_run(["export", arg["id"]], stdin=subprocess.DEVNULL, stdout=f)
+        f.seek(0)
+        shutil.copyfileobj(f, sys.stdout.buffer)
+elif op == "oc_import":  # one session from stdin; opencode files it under the folder it is run in
+    fd, tmp = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            shutil.copyfileobj(sys.stdin.buffer, f)
+        oc_run(["import", tmp], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, cwd=arg["cwd"])
+    finally:
+        os.unlink(tmp)
+elif op == "inspect":
     out = {"home": HOME, "sessions": {}, "sizes": {}, "exists": {}, "logins": {}}
     for s in arg.get("sessions", []):
         config = os.path.expanduser(s["config"])
@@ -1655,6 +1944,8 @@ def pick_sessions(sessions, nums, selectors, home):
         if rng and (x.strip().startswith("#") or len(bare) < 6):
             lo, hi = int(rng.group(1)), int(rng.group(2) or rng.group(1))
             hit = [s for s in sessions if lo <= nums.get(s["id"], 0) <= hi]
+        elif re.fullmatch(r"ses_\w+", bare):  # opencode; its ids are case-sensitive
+            hit = [s for s in sessions if s["id"].startswith(bare)]
         elif re.fullmatch(r"[0-9a-f-]{6,36}", bare.lower()):
             hit = [s for s in sessions if s["id"].startswith(bare.lower())]
         else:
@@ -1677,8 +1968,8 @@ def move_cmd(node, cfg, is_self, op, arg):
     return ssh + [host] + [shlex.quote(v) for v in args]
 
 
-def move_inspect(node, cfg, is_self, arg):
-    r = subprocess.run(move_cmd(node, cfg, is_self, "inspect", arg), stdin=subprocess.DEVNULL,
+def move_inspect(node, cfg, is_self, arg, op="inspect"):
+    r = subprocess.run(move_cmd(node, cfg, is_self, op, arg), stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=900)
     if r.returncode != 0:
         sys.exit("claude-explorer: %s: %s" % (node["name"], (r.stderr.strip().splitlines() or
@@ -1773,6 +2064,26 @@ def move_stream(src, dst, cfg, paths, rename, roots, rewrite, label):
     return report
 
 
+def move_opencode(src, dst, cfg, sid, cwd, rewrite):
+    """Copy one opencode session with opencode's own export and import. Returns an error message or None."""
+    try:
+        r = subprocess.run(move_cmd(src[0], cfg, src[1], "oc_export", {"id": sid}), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
+        if r.returncode == 0:
+            body = r.stdout.decode("utf-8")
+            body = rewrite(body) if rewrite else body
+            json.loads(body)  # complete?
+            r = subprocess.run(move_cmd(dst[0], cfg, dst[1], "oc_import", {"cwd": cwd}), input=body.encode("utf-8"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except ValueError as e:
+        return "unreadable export: %s" % e
+    if r.returncode != 0:
+        return (r.stderr.decode(errors="replace").strip().splitlines() or ["exit %d" % r.returncode])[-1][:200]
+    return None
+
+
 def human_bytes(n):
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
@@ -1800,7 +2111,7 @@ def find_host(cfg, name):
 def move_main(argv):
     ap = argparse.ArgumentParser(
         prog="claude-explorer move",
-        description="Move Claude Code sessions from one host to another (before maintenance, say): the "
+        description="Move Claude Code and opencode sessions from one host to another (before maintenance, say): the "
                     "transcripts, their checkpoints and memory, and the folders they work in. Shows the plan "
                     "and asks first; nothing on the source host is changed or deleted.")
     ap.add_argument("sessions", nargs="*", metavar="SESSION",
@@ -1828,6 +2139,8 @@ def move_main(argv):
     data = claude_on_host(src[0], cfg, src[1], a.days)
     if "error" in data:
         sys.exit("claude-explorer: %s: %s" % (a.src, data["error"]))
+    for w in data.get("warnings", []):
+        print("warning: %s: %s" % (a.src, w), file=sys.stderr)
     src_home = data["home"]
     sessions = data["sessions"]
     for s in sessions:
@@ -1849,8 +2162,11 @@ def move_main(argv):
         sys.exit("claude-explorer: no session to move on %s" % a.src)
     for s in sessions:
         s["state"] = claude_classify(s)
-    live = [s for s in sessions if s.get("live")]
-    sessions = [s for s in sessions if not s.get("live")]
+    is_open = lambda s: s.get("live") or s.get("maybe_live")  # in doubt, it stays
+    live = [s for s in sessions if is_open(s)]
+    sessions = [s for s in sessions if not is_open(s)]
+    claude = [s for s in sessions if s["tool"] == "claude"]  # files to copy
+    opencode = [s for s in sessions if s["tool"] == "opencode"]  # rows of a database: exported and imported
 
     # 2. What each session needs, on both hosts.
     cap = int(a.max_gb * 2**30)
@@ -1859,15 +2175,22 @@ def move_main(argv):
     if a.no_folders:
         folders = []
     info = move_inspect(src[0], cfg, src[1], {"sessions": [{"id": s["id"], "path": s["path"], "config": s["config"]}
-                                                           for s in sessions], "sizes": folders, "cap": cap})
-    dst_probe = move_inspect(dst[0], cfg, dst[1], {"configs": sorted({s["config"] for s in sessions})})
+                                                           for s in claude], "sizes": folders, "cap": cap})
+    dst_probe = move_inspect(dst[0], cfg, dst[1], {"configs": sorted({s["config"] for s in claude})})
     dst_home = dst_probe["home"]
+    oc_src = oc_dst = {"bin": None, "login": False, "have": {}}
+    if opencode:
+        oc_src = move_inspect(src[0], cfg, src[1], {"ids": [s["id"] for s in opencode]}, "opencode")
+        oc_dst = move_inspect(dst[0], cfg, dst[1], {"ids": [x for s in opencode for x in
+                                                            [s["id"]] + oc_src["have"].get(s["id"], [])]}, "opencode")
 
     def translate(path):
         return dst_home + path[len(src_home):] if under(path, src_home) else path
 
     renames = {}  # source path prefix -> target path prefix, longest first when applied
-    for s in sessions:
+    for s in opencode:
+        s["new_cwd"] = s["resume_in"] = translate(s["cwd"])
+    for s in claude:
         old_dir = os.path.dirname(s["path"])
         # `claude --resume` finds a session from the folder it was started in (its projects/ folder name),
         # which may not be the last folder it worked in.
@@ -1892,7 +2215,8 @@ def move_main(argv):
                 return renames[p] + path[len(p):]
         return path
 
-    there_info = move_inspect(dst[0], cfg, dst[1], {"exists": [s["new_path"] for s in sessions] +
+    there_info = move_inspect(dst[0], cfg, dst[1], {"exists": [s["new_path"] for s in claude] +
+                                                    [s["new_cwd"] for s in opencode] +
                                                     [translate(f) for f in folders],
                                                     "writable": [translate(f) for f in folders],
                                                     "sizes": [translate(f) for f in folders], "cap": 0})
@@ -1920,8 +2244,18 @@ def move_main(argv):
                                                          ", git %s, %d uncommitted" % (size["git"]["branch"],
                                                                                        size["git"]["dirty"])
                                                          if size["git"] else "")
-    todo = [s for s in sessions if not exists.get(s["new_path"])]
-    there = [s for s in sessions if exists.get(s["new_path"])]
+    there = [s for s in sessions if (s["id"] in oc_dst["have"] if s["tool"] == "opencode" else
+                                     exists.get(s["new_path"]))]
+    todo = [s for s in sessions if s not in there]
+    blocked = []  # (opencode session, why it can't move): opencode must run on both hosts, in the folder
+    for s in todo:
+        if s["tool"] == "opencode":
+            missing = [h for h, oc in ((a.src, oc_src), (a.dst, oc_dst)) if not oc["bin"]]
+            if missing:
+                blocked.append((s, "opencode isn't installed on %s" % " and ".join(missing)))
+            elif not exists.get(s["new_cwd"]) and not any(under(s["cwd"], f) for f in copy):
+                blocked.append((s, "its folder won't be on %s; copy it there first" % a.dst))
+    todo = [s for s in todo if not any(s is b for b, _ in blocked)]
 
     # 3. The plan.
     print("Move from %s (%s) to %s (%s)" % (a.src, src_home, a.dst, dst_home))
@@ -1938,7 +2272,12 @@ def move_main(argv):
     if live:
         print("\nStill open on %s, NOT moved (exit them first, then run this again):" % a.src)
         for s in sorted(live, key=lambda s: nums[s["id"]]):
-            print(row(s, "  (pid %s)" % s["live"]["pid"]))
+            print(row(s, "  (pid %s)" % s["live"]["pid"] if s.get("live") else
+                      "  (maybe open: pid %s)" % s["maybe_live"]))
+    if blocked:
+        print("\nopencode sessions that can't move now:")
+        for s, why in sorted(blocked, key=lambda b: nums[b[0]["id"]]):
+            print(row(s, "  (%s)" % why))
     if folders:
         print("\nFolders:")
         for f in folders:
@@ -1955,6 +2294,8 @@ def move_main(argv):
         print("\nNot logged in on %s: %s (log in there with `%s` and /login)" % (
             a.dst, ", ".join(names.get(c, c) for c in no_login),
             "; ".join(resume_cmd(c).replace(" --resume", "") for c in no_login)))
+    if any(s["tool"] == "opencode" for s in todo) and not oc_dst["login"]:
+        print("\nopencode has no login on %s (log in there with `opencode auth login`)" % a.dst)
     if src_home != dst_home:
         print("\nPaths under %s are rewritten to %s in the transcripts." % (src_home, dst_home))
     total = sum(info["sizes"][f]["bytes"] for f in copy)
@@ -1977,7 +2318,9 @@ def move_main(argv):
     # 4. Copy: sessions first (small), then each folder. The target never replaces an existing file.
     rewrite = home_rewriter(src_home, dst_home)
     failed = False
-    session_paths = sorted({p for s in todo for p in (info["sessions"].get(s["id"]) or {}).get("paths", [])})
+    claude = [s for s in todo if s["tool"] == "claude"]
+    opencode = [s for s in todo if s["tool"] == "opencode"]
+    session_paths = sorted({p for s in claude for p in (info["sessions"].get(s["id"]) or {}).get("paths", [])})
     # where the target may write: its home, and account dirs that live outside it
     roots = sorted({dst_home} | {os.path.dirname(rename(p)) for p in session_paths if not under(p, src_home)})
     if session_paths:
@@ -1995,9 +2338,19 @@ def move_main(argv):
             print("  " + e, file=sys.stderr)
         failed |= bool(r["failed"])
 
+    for s in opencode:  # after the folders: the import runs in the session's own
+        for sid in [s["id"]] + [x for x in oc_src["have"].get(s["id"], []) if x not in oc_dst["have"]]:
+            error = move_opencode(src, dst, cfg, sid, s["new_cwd"], rewrite)
+            if error:
+                print("  opencode %s: FAILED: %s" % (sid, error), file=sys.stderr)
+                failed = True
+                break
+
     # 5. Check, remember, and say how to go on.
-    check = move_inspect(dst[0], cfg, dst[1], {"exists": [s["new_path"] for s in todo]})["exists"]
-    arrived = [s for s in todo if check.get(s["new_path"])]
+    check = move_inspect(dst[0], cfg, dst[1], {"exists": [s["new_path"] for s in claude]})["exists"]
+    have = move_inspect(dst[0], cfg, dst[1], {"ids": [s["id"] for s in opencode]}, "opencode")["have"] \
+        if opencode else {}
+    arrived = [s for s in todo if (s["id"] in have if s["tool"] == "opencode" else check.get(s["new_path"]))]
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
         with open(MOVE_STATE) as fh:
@@ -2012,7 +2365,7 @@ def move_main(argv):
     for s in sorted(arrived, key=lambda s: (s["resume_in"], s["end"])):
         print("  #%-4d %s\n        ssh %s, then: cd %s && %s" % (
             nums[s["id"]], one_line(s["title"] or s["first_prompt"], 60), a.dst, shlex.quote(s["resume_in"]),
-            resume_cmd(s["config"], s["id"])))
+            resume_session(s)))
     print("\nThe originals are still on %s; nothing there was changed." % a.src)
     if failed or len(arrived) < len(todo):
         sys.exit(1)
