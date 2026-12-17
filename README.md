@@ -1,13 +1,14 @@
 # Claude Explorer
 
 Find, triage and dispatch [Claude Code](https://claude.com/claude-code) work across all your machines.
+Works with [OpenCode](https://opencode.ai) sessions too.
 
 **Start everything on the run. Run all the code in the cloud. Deliver everything on the ground.**
 
 Starting is easy. Fifty sessions later, half of them are still up in the air. If you multitask by nature, or
 live with ADHD, you know the feeling. Other dashboards watch your agents. Claude Explorer helps you land them.
 
-- **Everything in sight:** every Claude Code session on every machine, in one list.
+- **Everything in sight:** every Claude Code and OpenCode session on every machine, in one list.
 - **Sorted by your next move:** run a command, push git, answer, restart, wait or close.
 - **Hand it off:** `dispatch` gives Todoist tasks labelled `@claude` to unattended agents on free machines
   and Claude accounts, and posts their reports back as comments.
@@ -44,6 +45,9 @@ claude-explorer --hosts asus,gpu-1   # only these hosts, no Tailscale needed
 | `claude-explorer videos`   | Gather terminal screen recordings from every host into one folder             |
 
 Every command takes `--help`; `todo`, `dispatch`, `move` and `videos` take `--dry-run`.
+
+OpenCode sessions are picked up automatically by the triage, `todo` and `move`. `dispatch` starts Claude Code
+agents only.
 
 ## Documentation
 
