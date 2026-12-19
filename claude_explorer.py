@@ -2795,7 +2795,7 @@ def ui_session(s, nodes, cfg):
         "end": s["end"], "start": s.get("start"), "prompts": s.get("prompts"),
         "state": s["state"], "method": s["method"], "next": one_line(next_step(s), 600),
         "first_prompt": s["first_prompt"], "last_prompt": s["last_prompt"], "last_reply": s["last_reply"],
-        "git": git_note(git) if git else None, "live": bool(s.get("live")),
+        "git": git_note(git) if git else None, "live": bool(s.get("live")), "maybe_live": bool(s.get("maybe_live")),
         "resume": ui_resume(s, node, cfg, is_self),
     }
 
@@ -3479,6 +3479,7 @@ background:color-mix(in srgb,var(--bad) 9%,var(--card));border:1px solid color-m
 <div class="seg" id="by"><button data-by="method" class="on">To do</button><button data-by="state">State</button><button data-by="node">Host</button><button data-by="user">User</button><button data-by="date">Date</button></div>
 <div class="seg" id="sort" title="Order by the time of the last action"><button data-sort="new" class="on">Newest first</button><button data-sort="old">Oldest first</button></div>
 <label class="chk"><input type="checkbox" id="all"> show done</label>
+<label class="chk" title="Only the sessions open in a terminal right now (or maybe open)"><input type="checkbox" id="open"> open only</label>
 <div class="chips" id="hosts"></div></div></header>
 <main><div class="errs" id="errs"></div><div class="people" id="people"></div><div class="summary" id="summary"></div><div id="groups"></div><div id="board"></div><div class="foot" id="foot"></div></main>
 <div class="toast" id="toast"></div>
@@ -3525,13 +3526,14 @@ const tok = new URLSearchParams(location.search).get("token");
 const api = p => p + (tok ? "?token=" + encodeURIComponent(tok) : "");
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ui = Object.assign({view: "sessions", by: "method", sort: "new", all: false, q: "", hosts: []}, JSON.parse(localStorage.getItem("cx-ui") || "{}"));
-for (const [k, v] of new URLSearchParams(location.search))  // ?by=date&sort=old&q=words&all=1&hosts=a,b
+const ui = Object.assign({view: "sessions", by: "method", sort: "new", all: false, open: false, q: "", hosts: []}, JSON.parse(localStorage.getItem("cx-ui") || "{}"));
+for (const [k, v] of new URLSearchParams(location.search))  // ?by=date&sort=old&q=words&all=1&open=1&hosts=a,b
   if (k === "view" && ["sessions", "board"].includes(v)) ui.view = v;
   else if (k === "by" && ["method", "state", "node", "user", "date"].includes(v)) ui.by = v;
   else if (k === "sort" && ["new", "old"].includes(v)) ui.sort = v;
   else if (k === "q") ui.q = v;
   else if (k === "all") ui.all = v === "1";
+  else if (k === "open") ui.open = v === "1";
   else if (k === "hosts") ui.hosts = v.split(",").filter(Boolean);
 const opened = new Set();
 let data = null;
@@ -3552,7 +3554,8 @@ function visible() {
   const words = ui.q.toLowerCase().split(/\s+/).filter(Boolean);
   const seen = new Set();
   return data.sessions.filter(s => {
-    if (!ui.all && s.method === "DONE") return false;
+    if (ui.open && !(s.live || s.maybe_live)) return false;
+    if (!ui.all && !ui.open && s.method === "DONE") return false;
     if (ui.hosts.length && !ui.hosts.includes(s.node)) return false;
     const key = s.method === "GIT" ? s.node + "\0" + s.cwd : s.id;   // one git row per folder, as in the terminal
     if (seen.has(key)) return false;
@@ -3692,7 +3695,7 @@ function draw() {
   document.querySelectorAll("#view button").forEach(b => b.classList.toggle("on", b.dataset.view === ui.view));
   document.querySelectorAll("#by button").forEach(b => b.classList.toggle("on", b.dataset.by === ui.by));
   document.querySelectorAll("#sort button").forEach(b => b.classList.toggle("on", b.dataset.sort === ui.sort));
-  $("all").checked = ui.all; if ($("q").value !== ui.q) $("q").value = ui.q;
+  $("all").checked = ui.all; $("open").checked = ui.open; if ($("q").value !== ui.q) $("q").value = ui.q;
   $("hdr").classList.toggle("scanning", !data || data.scanning);
   if (!data) return;
   $("status").textContent = data.scanning ? (data.scanned ? "refreshing…" : "reading hosts…")
@@ -3724,7 +3727,7 @@ function draw() {
     list.sort((a, b) => ui.sort === "old" ? when(a.end) - when(b.end) : when(b.end) - when(a.end));
     html += `<section id="g-${esc(g)}"><h2>${ui.by === "method" ? illu(g, "sm") : ""}${esc(label)} <span class="n">${list.length}</span></h2><div class="list">${list.map(card).join("")}</div></section>`;
   }
-  $("groups").innerHTML = html || `<div class="empty">${data.scanned ? (ui.q || ui.hosts.length ? "No session matches the filter." : "Nothing pending. 🎉") : "Reading every host… the first scan can take a minute."}</div>`;
+  $("groups").innerHTML = html || `<div class="empty">${data.scanned ? (ui.q || ui.hosts.length || ui.open ? "No session matches the filter." : "Nothing pending. 🎉") : "Reading every host… the first scan can take a minute."}</div>`;
   if (ui.view === "board" && !(document.activeElement && document.activeElement.dataset && document.activeElement.dataset.note)) drawBoard();
   const others = Object.entries(data.users || {}).filter(([, h]) => h.others.length).sort();
   $("people").innerHTML = others.length ? `<div class="t">Other users of Claude Code</div>` + others.map(([node, h]) =>
@@ -3757,6 +3760,7 @@ document.addEventListener("click", e => {
 $("q").addEventListener("input", e => { ui.q = e.target.value; save(); draw(); });
 document.addEventListener("input", e => { if (e.target.dataset && e.target.dataset.note) drafts[e.target.dataset.note] = e.target.value; });
 $("all").addEventListener("change", e => { ui.all = e.target.checked; save(); draw(); });
+$("open").addEventListener("change", e => { ui.open = e.target.checked; save(); draw(); });
 $("refresh").addEventListener("click", async () => { await fetch(api("api/refresh"), {method: "POST", headers: {"X-Claude-Explorer": "1"}}); if (data) data.scanning = true; draw(); });
 document.addEventListener("keydown", e => { if (e.key === "/" && document.activeElement !== $("q")) { e.preventDefault(); $("q").focus(); } });
 load(); loadBoard(); setInterval(load, 4000); setInterval(loadBoard, 4000);

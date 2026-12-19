@@ -117,8 +117,9 @@ claude-explorer web --bind 100.x.y.z --token s3cret  # from the tailnet: http://
 
 The same triage as `claude-explorer`, grouped by what to do, by state, by host, by user or by date (today, yesterday,
 this week, ...), newest or oldest last action first, with a filter box (`/` focuses it), host chips and a
-"show done" switch. The browser remembers these choices; a link can also set them:
-`http://localhost:8768/?by=date&sort=old&q=tailmon&hosts=bumblefoot,asus&all=1`. The hosts are read in the
+"show done" switch, and an "open only" switch that keeps the sessions open in a terminal right now (or maybe open).
+The browser remembers these choices; a link can also set them:
+`http://localhost:8768/?by=date&sort=old&q=tailmon&hosts=bumblefoot,asus&all=1&open=1`. The hosts are read in the
 background every `--every` seconds (default 120) and when you press Refresh.
 
 Each session has its next step, details (folder, git, first and last request, last reply) and buttons:
