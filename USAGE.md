@@ -10,6 +10,8 @@ Find, triage and dispatch [Claude Code](https://claude.com/claude-code) work acr
 - **Agents from Todoist.** `dispatch` goes the other way: Todoist tasks labelled `@claude` are handed to
   unattended Claude Code agents on your machines, spread over several Claude accounts (for example the seats
   of a Team plan), and their reports come back as comments.
+- **claude.ai conversations.** `export` reads the data export of claude.ai and finds the topics spread over
+  several conversations, so that you can go on in one.
 - **Moving sessions.** `move` carries these sessions, and the folders they work in, to another
   host before a machine goes down for maintenance. It only runs when you type it, and asks first.
 - **Zero install on the other hosts.** Hosts are discovered with `tailscale status --json` (or named with
@@ -74,6 +76,84 @@ Their hash starts with `ses_`; reopen one from its folder with `opencode --sessi
   refuses them all, and `todo` closes none of that host's opencode or git tasks. A session merely looked at
   in opencode, without sending anything, leaves no trace and doesn't count as open.
 - `dispatch` still starts Claude Code agents only.
+
+## claude.ai conversations
+
+The conversations of the claude.ai website and apps aren't on your machines, so they are read from the
+official data export. `export` finds the topics you started several conversations about:
+
+1. On claude.ai (or Claude Desktop): Settings > Privacy > Export data. The link comes by email and expires
+   after 24 hours; a large export is several ZIP files. On a Team or Enterprise plan, an owner has to allow
+   members to export their data.
+2. Give the file(s) to `export`. They are read in place, without unzipping, and their location is remembered.
+
+```sh
+claude-explorer export ~/Downloads/export-1.zip ~/Downloads/export-2.zip   # topics with several conversations
+claude-explorer export                        # the same export again
+claude-explorer export --find "lisbon hotel"  # before starting a new conversation: is there one already?
+claude-explorer export --merge 3 lisbon.md    # topic 3 in one file, oldest conversation first
+```
+
+`>` marks the most recent conversation of each topic: open its link and go on there. Or attach the file
+written by `--merge` to one new conversation (or add it to a project's files) and leave the old ones behind.
+
+- Nothing is sent anywhere, and nothing is changed on claude.ai: `export` can't merge, rename or delete
+  conversations there.
+- The export is a snapshot. The age of its latest conversation is printed; newer ones need a new export.
+- Topics come from the words of the titles and of your first three requests. The same topic in two languages
+  makes two topics. `--threshold 0.15` groups more, `--threshold 0.3` less.
+- Topic numbers change with the export, `--days` and `--threshold`: give `--merge` the same options as the
+  listing.
+- `--merge` keeps what you and Claude wrote; attached files are only named. It never overwrites a file.
+- `--all` also lists topics with one conversation, `--json` prints the list for other programs, and
+  `claude_exclude` hides conversations by title or first request.
+## In a web browser
+
+```sh
+claude-explorer web                             # http://localhost:8768/
+claude-explorer web --days 14 --every 60        # last two weeks, read the hosts again every minute
+claude-explorer web --bind 100.x.y.z --token s3cret  # from the tailnet: http://...:8768/?token=s3cret
+```
+
+The same triage as `claude-explorer`, grouped by what to do, by state, by host, by user or by date (today, yesterday,
+this week, ...), newest or oldest last action first, with a filter box (`/` focuses it), host chips and a
+"show done" switch. The browser remembers these choices; a link can also set them:
+`http://localhost:8768/?by=date&sort=old&q=tailmon&hosts=bumblefoot,asus&all=1`. The hosts are read in the
+background every `--every` seconds (default 120) and when you press Refresh.
+
+Each session has its next step, details (folder, git, first and last request, last reply) and buttons:
+
+| Button                  | What it does                                                                        |
+|-------------------------|-------------------------------------------------------------------------------------|
+| Yes / No / I don't know | Only on sessions that asked you something. After you confirm, Claude resumes the session in the background on its host with that reply, under the same limits as `dispatch` agents: edits allowed, no shell unless `dispatch_shell` gives one. Not for sessions still open in a terminal: answer there. The new reply shows on the next refresh. |
+| Show window             | Sessions still open: brings their terminal to the front, on the host they run on. Works for Terminal and iTerm on macOS (allow the Automation prompt once) and for Linux desktops with `wmctrl` or `xdotool`; not for Windows Terminal tabs or sessions started over ssh. |
+| Open in terminal        | Closed sessions: opens a terminal where `web` runs (a Windows Terminal tab under WSL, Terminal on macOS, the desktop's terminal on Linux) with the resume command, over `ssh -t` for another host. |
+| Copy ...                | Copy the resume command, a suggested command or the folder.                         |
+
+Other people's sessions are private: their files can only be read by them. Above the sessions, the page
+lists the other users of Claude Code on each host with what anyone there can see: their `/tmp/claude-<uid>`
+folder (last activity) and their running `claude` processes.
+
+### A board to help each other
+
+The users of a machine can share one kanban of everything they are waiting on, to help each other:
+
+```sh
+claude-explorer web --host-board --bind 100.x.y.z --token s3cret    # one of you keeps the board
+claude-explorer web --board "http://100.x.y.z:8768/?token=s3cret"   # everyone else (or "board" in the config)
+```
+
+Every page publishes its user's waiting sessions (to run a command, commit/push, answer, restart) after each
+scan, as `user@host`: their project, folder, next step, last request and the end of the last reply. A session
+that stops waiting moves to Done by itself; finished cards are kept a week. The Board tab shows three columns,
+Waiting for help, Someone is helping and Done: anyone can say "I'll help", leave a note (a suggested answer, a
+fix), mark a card done or reopen it. Each page acts as its own user; the board is stored in
+`~/.local/state/claude-explorer/board.json` where it is kept. Everyone who has the token is trusted: they see
+all the published sessions, and a program with the token could publish or act under any name.
+
+It listens on localhost by default. With `--bind`, anything that can reach the address sees every session and
+can answer them, unless `--token` is set. Under WSL, `--bind` can't use the Tailscale address (Tailscale runs
+in Windows): run `web` on a Linux or macOS host to reach it from other devices.
 
 ## Todoist tasks and points
 
@@ -191,6 +271,27 @@ least busy account logged in on its host; a label with an account name (`@seat2`
 hits its usage limit, the task goes back in the queue (label `@claude` again) and that account is left alone
 for `dispatch_rest_hours` (default 1). Triage and `todo` read the sessions of every account, and resume
 hints include the `CLAUDE_CONFIG_DIR` they need.
+
+### Staying logged in
+
+A normal `/login` expires now and then, and agents fail until you log in again. Claude Code can make a token
+that lasts a year instead (it needs a Claude subscription). `dispatch` uses it when it finds it in the
+account's config directory, in a file named `oauth-token`:
+
+```sh
+claude setup-token                              # sign in as the account; it prints the token
+(umask 077; cat > ~/.claude/oauth-token)        # paste the token, Enter, Ctrl-D
+claude-explorer dispatch --accounts             # "ok (token, 0 days old)"
+```
+
+Do it on every host, in each account's own directory (`~/.claude-seat2/oauth-token`). Whoever reads this file
+can use Claude as you: keep it out of git, backups and shared folders. It is never copied between hosts or
+printed. Make a new one before the year is over: an expired token fails even if `/login` was done since.
+
+Only `dispatch` reads this file. For the `claude` you start yourself, Claude Code reads the variable
+`CLAUDE_CODE_OAUTH_TOKEN`, but then Remote Control and the claude.ai connectors don't work, and the variable
+applies to every account started from that shell. How long the claude.ai website keeps you signed in is
+decided by the website; `claude-explorer export` needs no login.
 
 ## Terminal videos in one folder
 

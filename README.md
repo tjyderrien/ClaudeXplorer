@@ -14,6 +14,8 @@ live with ADHD, you know the feeling. Other dashboards watch your agents. Claude
   and Claude accounts, and posts their reports back as comments.
 - **Count what lands:** `todo` turns pending sessions into Todoist tasks and scores every one you finish,
   with levels and a streak.
+- **One topic, one conversation:** `export` finds the claude.ai conversations you started about the same thing,
+  and merges them into one file to go on from.
 - **Move before maintenance:** `move` carries sessions, and the folders they work in, to another host.
 
 One Python file, standard library only. Hosts are found with Tailscale (or named with `--hosts`) and read
@@ -42,7 +44,9 @@ claude-explorer --hosts asus,gpu-1   # only these hosts, no Tailscale needed
 | `claude-explorer todo`     | Sync pending sessions into Todoist; points, levels and streak                 |
 | `claude-explorer dispatch` | Start Claude Code agents for Todoist tasks labelled `@claude`, post reports   |
 | `claude-explorer move`     | Copy sessions and their folders to another host, after asking                 |
+| `claude-explorer export`   | claude.ai conversations grouped by topic, from its data export                |
 | `claude-explorer videos`   | Gather terminal screen recordings from every host into one folder             |
+| `claude-explorer web`      | The triage in a web browser: answer sessions, show or reopen their terminal   |
 
 Every command takes `--help`; `todo`, `dispatch`, `move` and `videos` take `--dry-run`.
 
